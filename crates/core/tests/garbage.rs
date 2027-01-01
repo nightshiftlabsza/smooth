@@ -194,10 +194,108 @@ fn typed_text() {
         let _ = (search::score(t, "Visual Studio Code"), search::score("code", t), search::shortcut(t), search::as_url(t), search::encode(t));
     });
     let text = toml_of(&config::Config::default());
+    let default = config::Config::default();
+    assert_config_invariants(&default, true);
     feed(&[&text], |t| {
         let c = config::Config::parse(t);
-        assert!(c.bar.zone(config::Island::Apps).is_some() && (0.3..=0.95).contains(&c.look.tint));
+        assert_config_invariants(&c, c != default);
+        if let Some(changed) = config::Config::changed(t) {
+            assert_eq!(changed, c);
+        }
+        if let Some(given) = config::Config::given(t) {
+            assert_eq!(given, c);
+        }
     });
+}
+
+fn assert_config_invariants(c: &config::Config, round_trip: bool) {
+    use config::{Bar, Calendar, General, Island};
+    use std::collections::HashSet;
+
+    assert!(c.general.language == i18n::AUTO || i18n::find(&c.general.language).is_some());
+    assert!(Calendar::MAIN.contains(&c.general.calendar));
+    assert!(c.general.size.is_finite() && (General::SIZE_MIN..=General::SIZE_MAX).contains(&c.general.size));
+
+    let all_islands: Vec<Island> = c.bar.islands().collect();
+    let unique_islands: HashSet<Island> = all_islands.iter().copied().collect();
+    assert_eq!(all_islands.len(), unique_islands.len());
+    for fixed in [Island::Pill, Island::Status, Island::Apps] {
+        assert!(unique_islands.contains(&fixed));
+    }
+
+    for s in c.bar.screens.values() {
+        assert_ne!(*s, config::OnScreen::default());
+        assert!(!s.without.contains(&Island::Pill));
+        let unique: HashSet<Island> = s.without.iter().copied().collect();
+        assert_eq!(unique.len(), s.without.len());
+    }
+
+    let unique_tiles: HashSet<config::Tile> = c.quick.tiles.iter().copied().collect();
+    assert_eq!(unique_tiles.len(), c.quick.tiles.len());
+
+    for (i, sym) in c.status.hidden.iter().enumerate() {
+        assert!(!c.status.hidden[i + 1..].contains(sym));
+    }
+
+    for list in [&c.bar.tray_pins, &c.bar.tray_order, &c.bar.tray_hidden] {
+        let unique: HashSet<&str> = list.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), list.len());
+    }
+    assert!(c.bar.tray_hidden.iter().all(|k| !c.bar.tray_pins.contains(k)));
+
+    assert!(c.bar.distance.is_finite() && (0.0..=Bar::DISTANCE_MAX).contains(&c.bar.distance));
+    assert!(c.bar.growth.is_finite() && (Bar::GROWTH_MIN..=Bar::GROWTH_MAX).contains(&c.bar.growth));
+    assert!(c.bar.icon_size.is_finite() && (Bar::ICON_SIZE_MIN..=Bar::ICON_SIZE_MAX).contains(&c.bar.icon_size));
+    assert!(c.bar.recent <= Bar::RECENT_MAX);
+
+    assert!(c.look.tint.is_finite() && (0.3..=0.95).contains(&c.look.tint));
+    assert!(c.look.shadows.is_finite() && (0.0..=100.0).contains(&c.look.shadows));
+    assert!(c.look.corners.is_finite() && (0.0..=100.0).contains(&c.look.corners));
+    assert!(matches!(c.look.accent.as_str(), "" | "windows") || color::Color::parse(&c.look.accent).is_some());
+
+    if let Some(town) = &c.weather.town {
+        assert!(town.lat.is_finite() && (-90.0..=90.0).contains(&town.lat));
+        assert!(town.lon.is_finite() && (-180.0..=180.0).contains(&town.lon));
+    }
+
+    assert!((2..=60).contains(&c.alerts.seconds));
+    assert!((1..=240).contains(&c.home.focus_minutes));
+    assert!((0..=60).contains(&c.home.break_minutes));
+    assert!((0..=1440).contains(&c.home.remind_minutes));
+    assert!(c.home.timers.iter().all(|m| (1..=180).contains(m)));
+    assert!((10..=1000).contains(&c.feeds.remember));
+
+    if round_trip {
+        let serialized = c.text().unwrap();
+        assert_eq!(config::Config::parse(&serialized), *c);
+        assert_eq!(config::Config::changed(&serialized), Some(c.clone()));
+    }
+}
+
+#[test]
+fn config_hot_reload_and_repair_properties() {
+    let default = config::Config::default();
+    let seeds = [
+        "\u{feff}[bar]\nedge = \"top\"\ndistance = nan\ngrowth = inf\nicon_size = -5.0\n[bar.screens.tv]\noff = true\nhide = \"later\"\nwithout = [\"disk\", \"disk\", \"pill\", \"future\"]\n[weather.town]\nname = \"Rome\"\nregion = \"IT\"\nlat = nan\nlon = 12.5\n[status]\nhidden = [\"sound\", \"sound\", \"clock\"]\n",
+        "[general]\nsize = 999.9\ncalendar = \"chinese\"\nlanguage = \"xx\"\n[look]\ntint = -inf\nshadows = nan\ncorners = 150.0\naccent = \"#gggggg\"\n[home]\nfocus_minutes = -5\nbreak_minutes = 999\nremind_minutes = -1\ntimers = [0, 999]\n[alerts]\nseconds = 0\n[feeds]\nremember = 1\n",
+        "[bar]\norder = [\"cpu\", \"cpu\", \"unknown\"]\nleft = [\"disk\", \"disk\"]\nright = [\"status\", \"show-desktop\"]\ntray_pins = [\"app:a:999999\", \"app:a:888888\"]\ntray_hidden = [\"app:a:777777\", \"app:b:1\"]\n[quick]\ntiles = [\"sound\", \"sound\", \"bad\"]\n",
+        "# comment only\n",
+        "[unknown]\nfoo = 1\n",
+    ];
+    let mut d = Dice(0x517C_C1B7_2722_0A95);
+    for s in seeds {
+        for i in 0..800 {
+            let input = if i == 0 { s.to_string() } else { damage(s, &mut d) };
+            let c = config::Config::parse(&input);
+            assert_config_invariants(&c, c != default);
+            if let Some(changed) = config::Config::changed(&input) {
+                assert_eq!(changed, c);
+            }
+            if let Some(given) = config::Config::given(&input) {
+                assert_eq!(given, c);
+            }
+        }
+    }
 }
 
 fn toml_of(c: &config::Config) -> String {
