@@ -753,8 +753,9 @@ impl Bar {
             }
         }
         for s in self.screens.values_mut() {
+            let mut seen = std::collections::HashSet::new();
             // The pill is what comes out when the rest of the bar is hidden.
-            s.without.retain(|i| *i != Island::Pill);
+            s.without.retain(|i| *i != Island::Pill && seen.insert(*i));
         }
         self.screens.retain(|_, s| *s != OnScreen::default());
         let (pins, hidden, start) = (&self.pins, &self.hidden_apps, &self.start_pins);
@@ -1337,10 +1338,57 @@ impl Ai {
         }
     }
 }
+const SECTIONS: [&str; 15] = ["general", "look", "bar", "switcher", "quick", "status", "pill", "home", "weather", "search", "alerts", "games", "feeds", "ai", "tools"];
+
+fn has_section(t: &toml::Table) -> bool {
+    t.iter().any(|(k, v)| v.is_table() && SECTIONS.contains(&k.as_str()))
+}
+
+fn merge_tables(base: &mut toml::Table, extra: toml::Table) {
+    for (k, v) in extra {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(e)) => merge_tables(b, e),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
+}
+
+fn salvage(val: &mut toml::Value, depth: u8, fits: &dyn Fn(&toml::Value) -> bool) -> bool {
+    if fits(val) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    match val {
+        toml::Value::Array(a) => {
+            a.retain(|x| fits(&toml::Value::Array(vec![x.clone()])));
+            !a.is_empty() && fits(val)
+        }
+        toml::Value::Table(t) => {
+            let one = |k: &str, v: &toml::Value| toml::Value::Table(toml::Table::from_iter([(k.to_string(), v.clone())]));
+            let mut kept = toml::Table::new();
+            for (k, mut x) in std::mem::take(t) {
+                if salvage(&mut x, depth - 1, &|sub| fits(&one(&k, sub))) {
+                    kept.insert(k, x);
+                }
+            }
+            *t = kept;
+            !t.is_empty() && fits(val)
+        }
+        _ => false,
+    }
+}
+
 impl Config {
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
-        let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };
+        let Ok(t) = text.trim_start_matches('\u{feff}').parse::<toml::Table>() else { return Config::default() };
+        Self::from_table(&t)
+    }
+    fn from_table(t: &toml::Table) -> Config {
         fn section<T: for<'a> Deserialize<'a> + Default + Serialize>(t: &toml::Table, k: &str) -> T {
             let Some(v) = t.get(k) else { return T::default() };
             if let Ok(x) = v.clone().try_into() {
@@ -1350,39 +1398,29 @@ impl Config {
             let one = |k: &str, v: &toml::Value| toml::Value::Table(toml::Table::from_iter([(k.to_string(), v.clone())]));
             let mut good = toml::Table::new();
             for (key, val) in v.as_table().into_iter().flatten() {
-                let fits = |v: &toml::Value| one(key, v).try_into::<T>().is_ok();
                 let mut val = val.clone();
-                if !fits(&val) {
-                    match &mut val {
-                        toml::Value::Array(a) => a.retain(|x| fits(&toml::Value::Array(vec![x.clone()]))),
-                        toml::Value::Table(t) => t.retain(|k, x| fits(&one(k, x))),
-                        _ => continue,
-                    }
-                    // With nothing left it says nothing.
-                    if val.as_array().is_some_and(|a| a.is_empty()) || !fits(&val) {
-                        continue;
-                    }
+                if salvage(&mut val, 3, &|v| one(key, v).try_into::<T>().is_ok()) {
+                    good.insert(key.clone(), val);
                 }
-                good.insert(key.clone(), val);
             }
             toml::Value::Table(good).try_into().unwrap_or_default()
         }
         let mut c = Config {
-            general: section(&t, "general"),
-            look: section(&t, "look"),
-            bar: section(&t, "bar"),
-            switcher: section(&t, "switcher"),
-            quick: section(&t, "quick"),
-            status: section(&t, "status"),
-            pill: section(&t, "pill"),
-            home: section(&t, "home"),
-            weather: section(&t, "weather"),
-            search: section(&t, "search"),
-            alerts: section(&t, "alerts"),
-            games: section(&t, "games"),
-            feeds: section(&t, "feeds"),
-            ai: section(&t, "ai"),
-            tools: section(&t, "tools"),
+            general: section(t, "general"),
+            look: section(t, "look"),
+            bar: section(t, "bar"),
+            switcher: section(t, "switcher"),
+            quick: section(t, "quick"),
+            status: section(t, "status"),
+            pill: section(t, "pill"),
+            home: section(t, "home"),
+            weather: section(t, "weather"),
+            search: section(t, "search"),
+            alerts: section(t, "alerts"),
+            games: section(t, "games"),
+            feeds: section(t, "feeds"),
+            ai: section(t, "ai"),
+            tools: section(t, "tools"),
         };
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {
@@ -1416,8 +1454,20 @@ impl Config {
         self.bar.repair();
         let mut seen = std::collections::HashSet::new();
         self.quick.tiles.retain(|t| seen.insert(*t));
+        let mut hidden = Vec::with_capacity(self.status.hidden.len());
+        self.status.hidden.retain(|s| {
+            if hidden.contains(s) {
+                false
+            } else {
+                hidden.push(*s);
+                true
+            }
+        });
         if let Some(pins) = &mut self.bar.start_pins {
             pins.repair();
+        }
+        if self.weather.town.as_ref().is_some_and(|t| !(t.lat.is_finite() && (-90.0..=90.0).contains(&t.lat) && t.lon.is_finite() && (-180.0..=180.0).contains(&t.lon))) {
+            self.weather.town = None;
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         for part in [&mut self.look.shadows, &mut self.look.corners] {
@@ -1436,23 +1486,23 @@ impl Config {
     /// The settings after somebody else changed the file. `None` while it is not whole: an editor may be halfway through, and a slip
     /// must not throw away what is in use.
     pub fn changed(text: &str) -> Option<Config> {
-        let t = text.trim_start_matches('\u{feff}');
-        (!t.trim().is_empty() && t.parse::<toml::Table>().is_ok()).then(|| Config::parse(t))
+        let t: toml::Table = text.trim_start_matches('\u{feff}').parse().ok()?;
+        has_section(&t).then(|| Self::from_table(&t))
     }
     /// Settings from a file that the user picked. `None` if there are none in it, so that a wrong file does not reset everything.
     pub fn given(text: &str) -> Option<Config> {
         let t: toml::Table = text.trim_start_matches('\u{feff}').parse().ok()?;
-        let ours = toml::Table::try_from(Config::default()).ok()?;
-        t.iter().any(|(k, v)| v.is_table() && ours.contains_key(k)).then(|| Config::parse(text.trim_start_matches('\u{feff}')))
+        has_section(&t).then(|| Self::from_table(&t))
     }
     /// The same with one thing changed, written like `status.date="full"`.
     pub fn with(&self, change: &str) -> Option<Config> {
         let mut t = toml::Table::try_from(self).ok()?;
         let new = change.parse::<toml::Table>().ok()?;
         for (section, keys) in new {
-            t.get_mut(&section)?.as_table_mut()?.extend(keys.try_into::<toml::Table>().ok()?);
+            let part = t.get_mut(&section)?.as_table_mut()?;
+            merge_tables(part, keys.try_into::<toml::Table>().ok()?);
         }
-        Some(Config::parse(&t.to_string()))
+        Some(Self::from_table(&t))
     }
     /// The same with these keys as they are at first. They are written like `bar.hide`.
     pub fn reset(&self, keys: &[&str]) -> Config {
@@ -1464,7 +1514,7 @@ impl Config {
                 None => part.remove(key),
             };
         }
-        let mut c = Config::parse(&t.to_string());
+        let mut c = Self::from_table(&t);
         if keys.contains(&"bar.order") {
             // What is pinned stays, and has to be somewhere.
             c.bar.place_tray();
@@ -1902,5 +1952,59 @@ mod tests {
             assert_eq!(["0", "35.4", "-3", "1000.0", "nan", "\"dark\""].map(of), [0.0, 35.0, 0.0, 100.0, 100.0, 100.0]);
         }
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+    #[test]
+    fn hot_reload_ignores_comment_only_and_unrelated_files() {
+        let ours = toml::Table::try_from(Config::default()).unwrap();
+        assert_eq!(ours.len(), SECTIONS.len());
+        assert!(SECTIONS.iter().all(|s| ours.contains_key(*s)));
+        for t in ["", " \n", "# just a comment\n", "\u{feff}# bom comment\n", "bar = 3\n", "[other]\nx = 1\n", "[bar", "[bar]\nhide = "] {
+            assert_eq!(Config::changed(t), None, "{t:?}");
+        }
+        assert_eq!(Config::parse("\u{feff}[bar]\nhide = \"always\"").bar.hide, Hide::Always);
+        assert_eq!(Config::changed("[bar]\n").unwrap(), Config::default());
+    }
+    #[test]
+    fn nested_screen_tables_salvage_valid_fields() {
+        let c = Config::parse(
+            r#"[bar]
+edge = "top"
+[bar.screens.tv]
+off = true
+hide = "later"
+without = ["disk", "future-island", "disk", "pill"]
+[bar.screens.desk]
+hide = "always"
+"#,
+        );
+        assert_eq!(c.bar.edge, Edge::Top);
+        let tv = c.bar.screens.get("tv").unwrap();
+        assert_eq!((tv.off, tv.hide, &tv.without[..]), (true, None, &[Island::Disk][..]));
+        assert_eq!(c.bar.hide_on("desk"), Hide::Always);
+        assert_eq!(Config::parse(&c.text().unwrap()), c);
+    }
+    #[test]
+    fn invalid_weather_coordinates_and_duplicate_lists_are_repaired() {
+        for raw in ["lat = nan\nlon = 12.0", "lat = inf\nlon = 12.0", "lat = 91.0\nlon = 12.0", "lat = 50.0\nlon = -181.0"] {
+            let c = Config::parse(&format!("[weather.town]\nname = \"Rome\"\nregion = \"IT\"\n{raw}\n"));
+            assert_eq!(c.weather.town, None, "{raw}");
+            assert_eq!(Config::parse(&c.text().unwrap()), c);
+        }
+        let valid = Config::parse("[weather.town]\nname = \"Pole\"\nregion = \"\"\nlat = -90.0\nlon = 180.0\n");
+        assert!(valid.weather.town.is_some());
+        assert_eq!(Config::parse(&valid.text().unwrap()), valid);
+        let c = Config::parse("[status]\nhidden = [\"sound\", \"clock\", \"sound\"]\n[bar.screens.tv]\nwithout = [\"cpu\", \"cpu\", \"disk\"]\n");
+        assert_eq!(c.status.hidden, [Symbol::Sound, Symbol::Clock]);
+        assert_eq!(c.bar.screens["tv"].without, [Island::Cpu, Island::Disk]);
+    }
+    #[test]
+    fn with_merges_nested_tables_without_dropping_siblings() {
+        let mut c = Config::default();
+        c.bar.on_screen("desk", |s| s.hide = Some(Hide::Covered));
+        c.bar.on_screen("tv", |s| s.without = vec![Island::Disk]);
+        let next = c.with("bar.screens.tv.hide = \"always\"").unwrap();
+        assert_eq!(next.bar.hide_on("desk"), Hide::Covered);
+        assert_eq!(next.bar.hide_on("tv"), Hide::Always);
+        assert_eq!(next.bar.screens["tv"].without, [Island::Disk]);
     }
 }
